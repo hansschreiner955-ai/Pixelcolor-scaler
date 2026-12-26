@@ -1,0 +1,177 @@
+name: APK bauen
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Projekt erzeugen
+        run: |
+          mkdir -p app/src/main/java/de/pixelcolor
+          echo 'android.useAndroidX=false' > gradle.properties
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'de.pixelcolor'
+            compileSdk 35
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 29; targetSdk 34; versionCode 1; versionName '0.1' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <application android:label="Pixelcolor Scaler" android:theme="@android:style/Theme.DeviceDefault">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/de/pixelcolor/MainActivity.java <<'EOF'
+          package de.pixelcolor;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL);
+              l.setPadding(48, 200, 48, 48);
+              Button start = new Button(this), stop = new Button(this);
+              start.setText("Start");
+              stop.setText("Stopp");
+              start.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this))
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                else
+                  startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1);
+              });
+              stop.setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
+              l.addView(start);
+              l.addView(stop);
+              setContentView(l);
+            }
+            protected void onActivityResult(int req, int code, Intent data) {
+              if (code == RESULT_OK)
+                startForegroundService(new Intent(this, CaptureService.class).putExtra("code", code).putExtra("data", data));
+            }
+          }
+          EOF
+          cat > app/src/main/java/de/pixelcolor/CaptureService.java <<'EOF'
+          package de.pixelcolor;
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.*;
+          import android.widget.*;
+
+          public class CaptureService extends Service {
+            MediaProjection projection;
+            VirtualDisplay display;
+            WindowManager wm;
+            FrameLayout box;
+            SurfaceTexture texture;
+            int frames;
+            long since;
+
+            public IBinder onBind(Intent i) { return null; }
+
+            public int onStartCommand(Intent i, int flags, int id) {
+              if (i == null || projection != null) return START_NOT_STICKY;
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("c", "Aufnahme", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "c")
+                .setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("Pixelcolor Scaler läuft").build());
+              projection = getSystemService(MediaProjectionManager.class)
+                .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
+              projection.registerCallback(new MediaProjection.Callback() {
+                public void onStop() { stopSelf(); }
+                public void onCapturedContentResize(int w, int h) { resize(w, h); }
+              }, new Handler(Looper.getMainLooper()));
+              show();
+              return START_NOT_STICKY;
+            }
+
+            void show() {
+              wm = getSystemService(WindowManager.class);
+              DisplayMetrics m = new DisplayMetrics();
+              wm.getDefaultDisplay().getRealMetrics(m);
+              box = new FrameLayout(this);
+              TextureView view = new TextureView(this);
+              TextView fps = new TextView(this);
+              fps.setTextColor(Color.GREEN);
+              fps.setBackgroundColor(Color.BLACK);
+              box.addView(view);
+              box.addView(fps, new FrameLayout.LayoutParams(-2, -2));
+              view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+                public void onSurfaceTextureAvailable(SurfaceTexture t, int w, int h) {
+                  texture = t;
+                  t.setDefaultBufferSize(m.widthPixels, m.heightPixels);
+                  display = projection.createVirtualDisplay("pixelcolor", m.widthPixels, m.heightPixels,
+                    m.densityDpi, 0, new Surface(t), null, null);
+                }
+                public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) {}
+                public boolean onSurfaceTextureDestroyed(SurfaceTexture t) { return true; }
+                public void onSurfaceTextureUpdated(SurfaceTexture t) {
+                  frames++;
+                  long now = SystemClock.elapsedRealtime();
+                  if (now - since >= 1000) { fps.setText(frames + " FPS"); frames = 0; since = now; }
+                }
+              });
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                m.widthPixels / 3, m.heightPixels / 3,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                  | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT);
+              p.gravity = Gravity.TOP | Gravity.END;
+              p.alpha = 0.8f; // sonst blockiert Android die Berührungen
+              wm.addView(box, p);
+            }
+
+            void resize(int w, int h) {
+              if (display == null) return;
+              texture.setDefaultBufferSize(w, h);
+              display.resize(w, h, getResources().getDisplayMetrics().densityDpi);
+              WindowManager.LayoutParams p = (WindowManager.LayoutParams) box.getLayoutParams();
+              p.width = w / 3;
+              p.height = h / 3;
+              wm.updateViewLayout(box, p);
+            }
+
+            public void onDestroy() {
+              if (display != null) display.release();
+              if (projection != null) projection.stop();
+              if (box != null) wm.removeView(box);
+            }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pixelcolor-scaler-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

@@ -22,7 +22,7 @@ jobs:
           android {
             namespace 'de.pixelcolor'
             compileSdk 35
-            defaultConfig { applicationId 'de.pixelcolor'; minSdk 29; targetSdk 34; versionCode 1; versionName '0.1' }
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 2; versionName '0.2' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -30,7 +30,7 @@ jobs:
             <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
-            <application android:label="Pixelcolor Scaler" android:theme="@android:style/Theme.DeviceDefault">
+            <application android:label="Pixelcolor Scaler" android:icon="@mipmap/icon" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -41,39 +41,95 @@ jobs:
             </application>
           </manifest>
           EOF
+          mkdir -p app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/drawable/fg.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#FF9D42" android:pathData="M32,32h20v20h-20z"/>
+            <path android:fillColor="#4FD1C5" android:pathData="M56,32h20v20h-20z"/>
+            <path android:fillColor="#A78BFA" android:pathData="M32,56h20v20h-20z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M56,56h20v6h-14v14h-6z"/>
+          </vector>
+          EOF
+          cat > app/src/main/res/drawable/bg.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android"><solid android:color="#101C26"/></shape>
+          EOF
+          cat > app/src/main/res/mipmap-anydpi-v26/icon.xml <<'EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+            <background android:drawable="@drawable/bg"/>
+            <foreground android:drawable="@drawable/fg"/>
+          </adaptive-icon>
+          EOF
           cat > app/src/main/java/de/pixelcolor/MainActivity.java <<'EOF'
           package de.pixelcolor;
           import android.app.Activity;
           import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.media.projection.MediaProjectionManager;
           import android.net.Uri;
           import android.os.Bundle;
           import android.provider.Settings;
+          import android.view.View;
           import android.widget.*;
 
           public class MainActivity extends Activity {
-            protected void onCreate(Bundle b) {
-              super.onCreate(b);
-              LinearLayout l = new LinearLayout(this);
-              l.setOrientation(LinearLayout.VERTICAL);
-              l.setPadding(48, 200, 48, 48);
-              Button start = new Button(this), stop = new Button(this);
-              start.setText("Start");
-              stop.setText("Stopp");
-              start.setOnClickListener(v -> {
+            LinearLayout list;
+            SeekBar sharp;
+
+            <T extends View> T add(T v, int top) {
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+              p.topMargin = top;
+              list.addView(v, p);
+              return v;
+            }
+            void text(String t, int size, int color, int top) {
+              TextView v = new TextView(this);
+              v.setText(t);
+              v.setTextSize(size);
+              v.setTextColor(color);
+              add(v, top);
+            }
+            Button button(String t, int back, int color, int top) {
+              Button b = new Button(this);
+              b.setText(t);
+              b.setAllCaps(false);
+              b.setTextSize(18);
+              b.setTextColor(color);
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(back);
+              g.setCornerRadius(40);
+              b.setBackground(g);
+              b.setPadding(0, 48, 0, 48);
+              return add(b, top);
+            }
+
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              list = new LinearLayout(this);
+              list.setOrientation(LinearLayout.VERTICAL);
+              list.setPadding(64, 160, 64, 64);
+              list.setBackgroundColor(0xFF101C26);
+              text("Pixelcolor", 40, 0xFFFF9D42, 0);
+              text("Scaler", 40, Color.WHITE, 0);
+              text("1. Start antippen\n2. \"Eine App teilen\" wählen, nicht den ganzen Bildschirm\n3. Spiel aussuchen", 16, 0xFFB9C7D1, 48);
+              text("Schärfe", 16, Color.WHITE, 72);
+              sharp = add(new SeekBar(this), 16);
+              sharp.setMax(100);
+              sharp.setProgress(50);
+              button("Start", 0xFFFF9D42, 0xFF101C26, 72).setOnClickListener(v -> {
                 if (!Settings.canDrawOverlays(this))
                   startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
                 else
                   startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1);
               });
-              stop.setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
-              l.addView(start);
-              l.addView(stop);
-              setContentView(l);
+              button("Stopp", 0xFF26394A, Color.WHITE, 32).setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
+              setContentView(list);
             }
+
             protected void onActivityResult(int req, int code, Intent data) {
               if (code == RESULT_OK)
-                startForegroundService(new Intent(this, CaptureService.class).putExtra("code", code).putExtra("data", data));
+                startForegroundService(new Intent(this, CaptureService.class)
+                  .putExtra("code", code).putExtra("data", data).putExtra("sharp", sharp.getProgress() / 50f));
             }
           }
           EOF
@@ -97,14 +153,21 @@ jobs:
             SurfaceTexture texture;
             int frames;
             long since;
+            float sharp;
 
             public IBinder onBind(Intent i) { return null; }
 
             public int onStartCommand(Intent i, int flags, int id) {
+              if (i != null && "stop".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
               if (i == null || projection != null) return START_NOT_STICKY;
               getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel("c", "Aufnahme", NotificationManager.IMPORTANCE_LOW));
+              float sharp = i.getFloatExtra("sharp", 1f);
+              this.sharp = sharp;
+              PendingIntent stop = PendingIntent.getService(this, 0,
+                new Intent(this, CaptureService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
               startForeground(1, new Notification.Builder(this, "c")
+                .addAction(new Notification.Action.Builder(null, "Stopp", stop).build())
                 .setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("Pixelcolor Scaler läuft").build());
               projection = getSystemService(MediaProjectionManager.class)
                 .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
@@ -125,6 +188,14 @@ jobs:
               TextView fps = new TextView(this);
               fps.setTextColor(Color.GREEN);
               fps.setBackgroundColor(Color.BLACK);
+              RuntimeShader shader = new RuntimeShader(
+                "uniform shader img; uniform float k;"
+                + "half4 main(float2 p) { half3 m = img.eval(p).rgb;"
+                + " half3 n = img.eval(p + float2(1.5, 0.0)).rgb + img.eval(p - float2(1.5, 0.0)).rgb"
+                + " + img.eval(p + float2(0.0, 1.5)).rgb + img.eval(p - float2(0.0, 1.5)).rgb;"
+                + " return half4(clamp(m + (m - n * 0.25) * k, 0.0, 1.0), 1.0); }");
+              shader.setFloatUniform("k", sharp);
+              view.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"));
               box.addView(view);
               box.addView(fps, new FrameLayout.LayoutParams(-2, -2));
               view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
@@ -143,12 +214,15 @@ jobs:
                 }
               });
               WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                m.widthPixels / 3, m.heightPixels / 3,
+                m.widthPixels, m.heightPixels,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                  | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                  | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
-              p.gravity = Gravity.TOP | Gravity.END;
+              p.gravity = Gravity.TOP | Gravity.LEFT;
+              p.setFitInsetsTypes(0);
+              p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
               p.alpha = 0.8f; // sonst blockiert Android die Berührungen
               wm.addView(box, p);
             }
@@ -158,8 +232,8 @@ jobs:
               texture.setDefaultBufferSize(w, h);
               display.resize(w, h, getResources().getDisplayMetrics().densityDpi);
               WindowManager.LayoutParams p = (WindowManager.LayoutParams) box.getLayoutParams();
-              p.width = w / 3;
-              p.height = h / 3;
+              p.width = w;
+              p.height = h;
               wm.updateViewLayout(box, p);
             }
 

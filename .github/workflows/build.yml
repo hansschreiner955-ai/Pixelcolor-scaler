@@ -22,7 +22,7 @@ jobs:
           android {
             namespace 'de.pixelcolor'
             compileSdk 35
-            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 7; versionName '0.7' }
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 8; versionName '0.8' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -236,7 +236,7 @@ jobs:
               for (int i = 0; i < 4; i++) {
                 glBindTexture(GL_TEXTURE_2D, tex[i]);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i < 2 ? w : mw, i < 2 ? h : mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, i < 2 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
@@ -275,6 +275,12 @@ jobs:
               glBindTexture(GL_TEXTURE_2D, texture);
             }
 
+            void mips(int texture) {
+              bind(1, texture);
+              glGenerateMipmap(GL_TEXTURE_2D);
+              glActiveTexture(GL_TEXTURE0);
+            }
+
             void frame() {
               if (done) return;
               in.updateTexImage();
@@ -285,7 +291,8 @@ jobs:
               glUseProgram(copy);
               glUniformMatrix4fv(glGetUniformLocation(copy, "T"), 1, false, matrix, 0);
               pass(copy, fbo[cur], w, h);
-              if (fresh) { cur = 1 - cur; pass(copy, fbo[cur], w, h); fresh = false; }
+            mips(tex[cur]);
+              if (fresh) { cur = 1 - cur; pass(copy, fbo[cur], w, h); mips(tex[cur]); fresh = false; }
               bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, 0);
               if (factor > 1) {
               pass(motion, fbo[3], mw, mh);
@@ -346,7 +353,7 @@ jobs:
               + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B; uniform vec2 px;\n"
               + "float cost(vec2 v) { float e = length(v) * 0.015;\n"
               + "for (int i = 0; i < 5; i++) { vec2 p = uv + (i == 0 ? vec2(0) : vec2(i < 3 ? float(i * 2 - 3) : 0.0, i > 2 ? float(i * 2 - 7) : 0.0)) * px;\n"
-              + "e += dot(abs(texture(B, p).rgb - texture(A, p - v * px).rgb), vec3(0.333)); }\n"
+              + "e += dot(abs(textureLod(B, p, 3.0).rgb - textureLod(A, p - v * px, 3.0).rgb), vec3(0.333)); }\n"
               + "return e; }\n"
               + "void main() { vec2 bv = vec2(0); float best = cost(bv) - 0.03;\n"
               + "for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 v = vec2(x, y) * 3.0; float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
@@ -366,10 +373,10 @@ jobs:
             static final String MIX =
               "#version 300 es\n"
               + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B, M; uniform vec2 px; uniform float t;\n"
-              + "void main() { vec3 a = texture(A, uv).rgb, b = texture(B, uv).rgb;\n"
+              + "void main() { vec3 a = textureLod(A, uv, 0.0).rgb, b = textureLod(B, uv, 0.0).rgb;\n"
               + "if (t >= 1.0 || length(a - b) < 0.02) { o = vec4(b, 1); return; }\n"
               + "vec2 d = (texture(M, uv).rg * 255.0 - 128.0) / 16.0 * px;\n"
-              + "vec3 p = texture(A, uv - d * t).rgb, n = texture(B, uv + d * (1.0 - t)).rgb;\n"
+              + "vec3 p = textureLod(A, uv - d * t, 0.0).rgb, n = textureLod(B, uv + d * (1.0 - t), 0.0).rgb;\n"
               + "o = vec4(mix(mix(p, n, t), t < 0.5 ? a : b, smoothstep(0.15, 0.35, length(p - n))), 1); }\n";
           }
           EOF
@@ -417,6 +424,7 @@ jobs:
             float ultra;
             float factor;
             FrameGen gen;
+            TextView close;
 
             public IBinder onBind(Intent i) { return null; }
 
@@ -438,6 +446,7 @@ jobs:
                 .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra("data"));
               projection.registerCallback(new MediaProjection.Callback() {
                 public void onStop() { stopSelf(); }
+                public void onCapturedContentVisibilityChanged(boolean visible) { if (box != null) box.setAlpha(visible ? 1f : 0f); }
                 public void onCapturedContentResize(int w, int h) { resize(w, h); }
               }, new Handler(Looper.getMainLooper()));
               show();
@@ -504,6 +513,18 @@ jobs:
               p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
               p.alpha = 1f;
               wm.addView(box, p);
+              close = new TextView(this);
+              close.setText("✕ Stopp");
+              close.setTextColor(Color.WHITE);
+              close.setBackgroundColor(0xCCC2410C);
+              close.setPadding(28, 16, 28, 16);
+              close.setOnClickListener(v -> stopSelf());
+              WindowManager.LayoutParams q = new WindowManager.LayoutParams(-2, -2,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+              q.gravity = Gravity.TOP | Gravity.RIGHT;
+              q.y = 220;
+              wm.addView(close, q);
             }
 
             void resize(int w, int h) {
@@ -521,6 +542,7 @@ jobs:
               if (gen != null) gen.release();
               if (projection != null) projection.stop();
               if (box != null) wm.removeView(box);
+              if (close != null) wm.removeView(close);
             }
           }
           EOF

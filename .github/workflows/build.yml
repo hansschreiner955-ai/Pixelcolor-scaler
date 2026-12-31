@@ -22,7 +22,7 @@ jobs:
           android {
             namespace 'de.pixelcolor'
             compileSdk 35
-            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 6; versionName '0.6' }
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 7; versionName '0.7' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -193,8 +193,8 @@ jobs:
             EGLSurface win;
             SurfaceTexture in, out;
             Surface inSurface;
-            int w, h, mw, mh, cur, oes, copy, motion, mix, real, shown;
-            final int[] tex = new int[3], fbo = new int[3];
+            int w, h, mw, mh, cur, oes, copy, motion, smooth, mix, real, shown;
+            final int[] tex = new int[4], fbo = new int[4];
             final float[] matrix = new float[16];
             long tNew, gap = 33000000, next, since;
             boolean fresh = true, dirty, done;
@@ -213,12 +213,12 @@ jobs:
                 ctx = EGL14.eglCreateContext(dpy, c[0], EGL14.EGL_NO_CONTEXT, new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
                 win = EGL14.eglCreateWindowSurface(dpy, c[0], new Surface(out), new int[]{EGL14.EGL_NONE}, 0);
                 EGL14.eglMakeCurrent(dpy, win, win, ctx);
-                copy = program(COPY); motion = program(MOTION); mix = program(MIX);
+                copy = program(COPY); motion = program(MOTION); smooth = program(SMOOTH); mix = program(MIX);
                 int[] id = new int[1];
                 glGenTextures(1, id, 0);
                 oes = id[0];
-                glGenTextures(3, tex, 0);
-                glGenFramebuffers(3, fbo, 0);
+                glGenTextures(4, tex, 0);
+                glGenFramebuffers(4, fbo, 0);
                 size(width, height);
                 in = new SurfaceTexture(oes);
                 in.setDefaultBufferSize(w, h);
@@ -230,10 +230,10 @@ jobs:
             }
 
             void size(int width, int height) {
-              w = width; h = height; mw = w / 16; mh = h / 16; fresh = true;
+              w = width; h = height; mw = w / 12; mh = h / 12; fresh = true;
               out.setDefaultBufferSize(w, h);
               if (in != null) in.setDefaultBufferSize(w, h);
-              for (int i = 0; i < 3; i++) {
+              for (int i = 0; i < 4; i++) {
                 glBindTexture(GL_TEXTURE_2D, tex[i]);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i < 2 ? w : mw, i < 2 ? h : mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -287,7 +287,11 @@ jobs:
               pass(copy, fbo[cur], w, h);
               if (fresh) { cur = 1 - cur; pass(copy, fbo[cur], w, h); fresh = false; }
               bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, 0);
-              if (factor > 1) pass(motion, fbo[2], mw, mh);
+              if (factor > 1) {
+              pass(motion, fbo[3], mw, mh);
+              bind(2, tex[3]);
+              pass(smooth, fbo[2], mw, mh);
+            }
               long now = System.nanoTime();
               gap = Math.max(8000000, Math.min(100000000, (gap * 4 + now - tNew) / 5));
               tNew = now; dirty = true; real++;
@@ -345,12 +349,20 @@ jobs:
               + "e += dot(abs(texture(B, p).rgb - texture(A, p - v * px).rgb), vec3(0.333)); }\n"
               + "return e; }\n"
               + "void main() { vec2 bv = vec2(0); float best = cost(bv) - 0.03;\n"
-              + "for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 v = vec2(x, y) * 2.0; float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
+              + "for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 v = vec2(x, y) * 3.0; float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
               + "vec2 c = bv;\n"
               + "for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 v = c + vec2(x, y); float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
               + "o = vec4((bv * 16.0 + 128.0) / 255.0, 0, 1); }\n";
 
             
+            static final String SMOOTH =
+              "#version 300 es\n"
+              + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D M; uniform vec2 px;\n"
+              + "void main() { float X[9]; float Y[9]; int n = 0;\n"
+              + "for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 v = texture(M, uv + vec2(i, j) * px).rg; X[n] = v.x; Y[n] = v.y; n++; }\n"
+              + "for (int a = 0; a < 8; a++) for (int b = 0; b < 8 - a; b++) { float t = X[b]; X[b] = min(t, X[b + 1]); X[b + 1] = max(t, X[b + 1]); t = Y[b]; Y[b] = min(t, Y[b + 1]); Y[b + 1] = max(t, Y[b + 1]); }\n"
+              + "o = vec4(X[4], Y[4], 0, 1); }\n";
+
             static final String MIX =
               "#version 300 es\n"
               + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B, M; uniform vec2 px; uniform float t;\n"
@@ -358,7 +370,7 @@ jobs:
               + "if (t >= 1.0 || length(a - b) < 0.02) { o = vec4(b, 1); return; }\n"
               + "vec2 d = (texture(M, uv).rg * 255.0 - 128.0) / 16.0 * px;\n"
               + "vec3 p = texture(A, uv - d * t).rgb, n = texture(B, uv + d * (1.0 - t)).rgb;\n"
-              + "o = vec4(mix(mix(p, n, t), mix(a, b, t), smoothstep(0.2, 0.5, length(p - n))), 1); }\n";
+              + "o = vec4(mix(mix(p, n, t), t < 0.5 ? a : b, smoothstep(0.15, 0.35, length(p - n))), 1); }\n";
           }
           EOF
           mkdir -p app/src/main/res/xml

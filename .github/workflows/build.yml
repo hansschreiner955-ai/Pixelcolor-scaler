@@ -22,7 +22,7 @@ jobs:
           android {
             namespace 'de.pixelcolor'
             compileSdk 35
-            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 3; versionName '0.3' }
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 5; versionName '0.5' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -75,6 +75,8 @@ jobs:
           public class MainActivity extends Activity {
             LinearLayout list;
             SeekBar sharp;
+            RadioButton ultra;
+            RadioGroup factors;
 
             <T extends View> T add(T v, int top) {
               LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
@@ -112,7 +114,34 @@ jobs:
               text("Pixelcolor", 40, 0xFFFF9D42, 0);
               text("Scaler", 40, Color.WHITE, 0);
               text("1. Start antippen\n2. \"Eine App teilen\" wählen, nicht den ganzen Bildschirm\n3. Spiel aussuchen", 16, 0xFFB9C7D1, 48);
-              text("Ultra-Schärfe", 16, Color.WHITE, 72);
+              text("Filter", 16, Color.WHITE, 56);
+              RadioGroup group = add(new RadioGroup(this), 8);
+              RadioButton plain = new RadioButton(this), ultra = new RadioButton(this);
+              plain.setText("Schärfer");
+              ultra.setText("Ultra");
+              for (RadioButton r : new RadioButton[]{plain, ultra}) {
+                r.setId(View.generateViewId());
+                r.setTextColor(Color.WHITE);
+                r.setTextSize(18);
+                group.addView(r);
+              }
+              group.check(plain.getId());
+              this.ultra = ultra;
+              text("Zwischenbilder", 16, Color.WHITE, 40);
+              factors = add(new RadioGroup(this), 8);
+              factors.setOrientation(LinearLayout.HORIZONTAL);
+              String[] names = {"Aus", "1,5×", "2×", "4×"};
+              for (int i = 0; i < 4; i++) {
+                RadioButton r = new RadioButton(this);
+                r.setId(100 + i);
+                r.setText(names[i]);
+                r.setTextColor(Color.WHITE);
+                r.setTextSize(18);
+                r.setPadding(0, 0, 32, 0);
+                factors.addView(r);
+              }
+              factors.check(102);
+              text("Stärke", 16, Color.WHITE, 40);
               sharp = add(new SeekBar(this), 16);
               sharp.setMax(100);
               sharp.setProgress(20);
@@ -123,14 +152,202 @@ jobs:
                   startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1);
               });
               button("Stopp", 0xFF26394A, Color.WHITE, 32).setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
-              setContentView(list);
+              ScrollView scroll = new ScrollView(this);
+              scroll.setBackgroundColor(0xFF101C26);
+              scroll.addView(list);
+              setContentView(scroll);
             }
 
             protected void onActivityResult(int req, int code, Intent data) {
               if (code == RESULT_OK)
                 startForegroundService(new Intent(this, CaptureService.class)
-                  .putExtra("code", code).putExtra("data", data).putExtra("sharp", sharp.getProgress() / 50f));
+                  .putExtra("code", code).putExtra("data", data).putExtra("sharp", sharp.getProgress() / 50f)
+                  .putExtra("ultra", ultra.isChecked() ? 1f : 0f)
+                  .putExtra("factor", new float[]{1f, 1.5f, 2f, 4f}[factors.getCheckedRadioButtonId() - 100]));
             }
+          }
+          EOF
+          cat > app/src/main/java/de/pixelcolor/FrameGen.java <<'EOF'
+          package de.pixelcolor;
+          import android.graphics.SurfaceTexture;
+          import android.opengl.*;
+          import android.os.*;
+          import android.view.*;
+          import java.util.function.Consumer;
+          import static android.opengl.GLES30.*;
+
+          class FrameGen implements Choreographer.FrameCallback {
+            final HandlerThread thread = new HandlerThread("gl");
+            final Handler gl, ui = new Handler(Looper.getMainLooper());
+            final float factor;
+            final Consumer<String> info;
+            EGLDisplay dpy;
+            EGLContext ctx;
+            EGLSurface win;
+            SurfaceTexture in, out;
+            Surface inSurface;
+            int w, h, mw, mh, cur, oes, copy, motion, mix, real, shown;
+            final int[] tex = new int[3], fbo = new int[3];
+            final float[] matrix = new float[16];
+            long tNew, gap = 33000000, next, since;
+            boolean fresh = true, dirty, done;
+
+            FrameGen(SurfaceTexture target, int width, int height, float f, Consumer<String> text, Consumer<Surface> ready) {
+              out = target; factor = f; info = text;
+              thread.start();
+              gl = new Handler(thread.getLooper());
+              gl.post(() -> {
+                dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+                int[] v = new int[2], n = new int[1];
+                EGL14.eglInitialize(dpy, v, 0, v, 1);
+                EGLConfig[] c = new EGLConfig[1];
+                EGL14.eglChooseConfig(dpy, new int[]{EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+                  EGL14.EGL_RENDERABLE_TYPE, 0x40, EGL14.EGL_NONE}, 0, c, 0, 1, n, 0);
+                ctx = EGL14.eglCreateContext(dpy, c[0], EGL14.EGL_NO_CONTEXT, new int[]{EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE}, 0);
+                win = EGL14.eglCreateWindowSurface(dpy, c[0], new Surface(out), new int[]{EGL14.EGL_NONE}, 0);
+                EGL14.eglMakeCurrent(dpy, win, win, ctx);
+                copy = program(COPY); motion = program(MOTION); mix = program(MIX);
+                int[] id = new int[1];
+                glGenTextures(1, id, 0);
+                oes = id[0];
+                glGenTextures(3, tex, 0);
+                glGenFramebuffers(3, fbo, 0);
+                size(width, height);
+                in = new SurfaceTexture(oes);
+                in.setDefaultBufferSize(w, h);
+                in.setOnFrameAvailableListener(st -> frame(), gl);
+                inSurface = new Surface(in);
+                ui.post(() -> ready.accept(inSurface));
+                Choreographer.getInstance().postFrameCallback(this);
+              });
+            }
+
+            void size(int width, int height) {
+              w = width; h = height; mw = w / 12; mh = h / 12; fresh = true;
+              out.setDefaultBufferSize(w, h);
+              if (in != null) in.setDefaultBufferSize(w, h);
+              for (int i = 0; i < 3; i++) {
+                glBindTexture(GL_TEXTURE_2D, tex[i]);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i < 2 ? w : mw, i < 2 ? h : mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+              }
+            }
+
+            void resize(int width, int height) { gl.post(() -> size(width, height)); }
+
+            int program(String fragment) {
+              int p = glCreateProgram();
+              String[] src = {VS, fragment};
+              for (int i = 0; i < 2; i++) {
+                int sh = glCreateShader(i == 0 ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER);
+                glShaderSource(sh, src[i]);
+                glCompileShader(sh);
+                glAttachShader(p, sh);
+              }
+              glLinkProgram(p);
+              glUseProgram(p);
+              String[] names = {"A", "B", "M"};
+              for (int i = 0; i < 3; i++) glUniform1i(glGetUniformLocation(p, names[i]), i);
+              return p;
+            }
+
+            void pass(int program, int target, int width, int height) {
+              glBindFramebuffer(GL_FRAMEBUFFER, target);
+              glViewport(0, 0, width, height);
+              glUseProgram(program);
+              glUniform2f(glGetUniformLocation(program, "px"), 1f / mw, 1f / mh);
+              glDrawArrays(GL_TRIANGLES, 0, 3);
+            }
+
+            void bind(int unit, int texture) {
+              glActiveTexture(GL_TEXTURE0 + unit);
+              glBindTexture(GL_TEXTURE_2D, texture);
+            }
+
+            void frame() {
+              if (done) return;
+              in.updateTexImage();
+              in.getTransformMatrix(matrix);
+              cur = 1 - cur;
+              glActiveTexture(GL_TEXTURE0);
+              glBindTexture(0x8D65, oes);
+              glUseProgram(copy);
+              glUniformMatrix4fv(glGetUniformLocation(copy, "T"), 1, false, matrix, 0);
+              pass(copy, fbo[cur], w, h);
+              if (fresh) { cur = 1 - cur; pass(copy, fbo[cur], w, h); fresh = false; }
+              bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, 0);
+              if (factor > 1) pass(motion, fbo[2], mw, mh);
+              long now = System.nanoTime();
+              gap = Math.max(8000000, Math.min(100000000, (gap * 4 + now - tNew) / 5));
+              tNew = now; dirty = true; real++;
+            }
+
+            public void doFrame(long vsync) {
+              if (done) return;
+              Choreographer.getInstance().postFrameCallback(this);
+              long now = System.nanoTime(), period = (long) (gap / factor);
+              boolean moving = factor > 1 && now - tNew < gap + period;
+              if (!fresh && (moving || dirty) && (factor <= 1 || now >= next - 2000000)) {
+                next = Math.max(next + period, now);
+                dirty = false;
+                bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, tex[2]);
+                glUseProgram(mix);
+                glUniform1f(glGetUniformLocation(mix, "t"), factor > 1 ? Math.min(1f, (now - tNew) / (float) gap) : 1f);
+                pass(mix, 0, w, h);
+                EGL14.eglSwapBuffers(dpy, win);
+                shown++;
+              }
+              if (now - since >= 1000000000) {
+                String text = "Spiel " + real + " / Ausgabe " + shown + " FPS";
+                ui.post(() -> info.accept(text));
+                real = shown = 0; since = now;
+              }
+            }
+
+            void release() {
+              gl.post(() -> {
+                done = true;
+                if (in != null) { in.release(); inSurface.release(); }
+                EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                EGL14.eglDestroySurface(dpy, win);
+                EGL14.eglDestroyContext(dpy, ctx);
+              });
+              thread.quitSafely();
+              try { thread.join(500); } catch (InterruptedException ignored) {}
+            }
+
+            static final String VS =
+              "#version 300 es\n"
+              + "out vec2 uv; void main() { uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2.0 - 1.0, 0, 1); }\n";
+
+            static final String COPY =
+              "#version 300 es\n"
+              + "#extension GL_OES_EGL_image_external_essl3 : require\n"
+              + "precision highp float; in vec2 uv; out vec4 o; uniform samplerExternalOES A; uniform mat4 T;\n"
+              + "void main() { o = texture(A, (T * vec4(uv, 0, 1)).xy); }\n";
+
+            static final String MOTION =
+              "#version 300 es\n"
+              + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B, M; uniform vec2 px; uniform float t;\n"
+              + "void main() { float best = 1e9; vec2 bv = vec2(0);\n"
+              + "for (int y = -4; y <= 4; y++) for (int x = -4; x <= 4; x++) { vec2 v = vec2(x, y); float e = length(v) * 0.025 - (x == 0 && y == 0 ? 0.04 : 0.0);\n"
+              + "for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 p = uv + vec2(i, j) * px;\n"
+              + "e += dot(abs(texture(B, p).rgb - texture(A, p - v * px).rgb), vec3(0.333)); }\n"
+              + "if (e < best) { best = e; bv = v; } }\n"
+              + "o = vec4((bv * 16.0 + 128.0) / 255.0, 0, 1); }\n";
+
+            static final String MIX =
+              "#version 300 es\n"
+              + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B, M; uniform vec2 px; uniform float t;\n"
+              + "void main() { vec3 a = texture(A, uv).rgb, b = texture(B, uv).rgb;\n"
+              + "if (t >= 1.0 || length(a - b) < 0.02) { o = vec4(b, 1); return; }\n"
+              + "vec2 d = (texture(M, uv).rg * 255.0 - 128.0) / 16.0 * px;\n"
+              + "vec3 p = texture(A, uv - d * t).rgb, n = texture(B, uv + d * (1.0 - t)).rgb;\n"
+              + "o = vec4(mix(mix(p, n, t), mix(a, b, t), smoothstep(0.2, 0.5, length(p - n))), 1); }\n";
           }
           EOF
           cat > app/src/main/java/de/pixelcolor/CaptureService.java <<'EOF'
@@ -154,6 +371,9 @@ jobs:
             int frames;
             long since;
             float sharp;
+            float ultra;
+            float factor;
+            FrameGen gen;
 
             public IBinder onBind(Intent i) { return null; }
 
@@ -164,6 +384,8 @@ jobs:
                 new NotificationChannel("c", "Aufnahme", NotificationManager.IMPORTANCE_LOW));
               float sharp = i.getFloatExtra("sharp", 1f);
               this.sharp = sharp;
+              ultra = i.getFloatExtra("ultra", 0f);
+              factor = i.getFloatExtra("factor", 2f);
               PendingIntent stop = PendingIntent.getService(this, 0,
                 new Intent(this, CaptureService.class).setAction("stop"), PendingIntent.FLAG_IMMUTABLE);
               startForeground(1, new Notification.Builder(this, "c")
@@ -189,7 +411,7 @@ jobs:
               fps.setTextColor(Color.GREEN);
               fps.setBackgroundColor(Color.BLACK);
               RuntimeShader shader = new RuntimeShader(
-                "uniform shader img; uniform float k;\n"
+                "uniform shader img; uniform float k; uniform float u;\n"
                 + "float3 px(float2 p) { return float3(img.eval(p).rgb); }\n"
                 + "bool same(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)) < 0.125; }\n"
                 + "half4 main(float2 o) {\n"
@@ -200,15 +422,16 @@ jobs:
                 + " if (same(n,e) && !same(n,w) && !same(e,s) && (same(ne,n) || same(ne,e) || !same(ne,sw))) { if (same(ne,e)) b = e; else b = n; }\n"
                 + " if (same(s,w) && !same(s,e) && !same(w,n) && (same(sw,s) || same(sw,w) || !same(sw,ne))) { if (same(sw,w)) c = w; else c = s; }\n"
                 + " if (same(e,s) && !same(e,n) && !same(s,w) && (same(se,e) || same(se,s) || !same(se,nw))) { if (same(se,e)) d = e; else d = s; }\n"
-                + " float3 m = (a + b + c + d) * 0.25;\n"
+                + " float3 m = u > 0.5 ? (a + b + c + d) * 0.25 : p;\n"
                 + " float x = k * 0.5;\n"
-                + " float3 r = m + (m - (n + e + s + w) * 0.25) * (0.45 + x * 2.5);\n"
-                + " r = (r - 0.5) * (1.03 + x * 0.14) + 0.5;\n"
+                + " float3 r = m + (m - (n + e + s + w) * 0.25) * (u > 0.5 ? 0.45 + x * 2.5 : 1.15 + x * 3.3);\n"
+                + " r = (r - 0.5) * (u > 0.5 ? 1.03 + x * 0.14 : 1.07 + x * 0.22) + 0.5;\n"
                 + " float l = dot(r, float3(0.2126, 0.7152, 0.0722));\n"
-                + " r = clamp(l + (r - l) * (1.08 + x * 0.35), 0.0, 1.0);\n"
+                + " r = clamp(l + (r - l) * (u > 0.5 ? 1.08 + x * 0.35 : 1.2 + x * 0.6), 0.0, 1.0);\n"
                 + " return half4(half3(r), 1.0);\n"
                 + "}\n");
               shader.setFloatUniform("k", sharp);
+              shader.setFloatUniform("u", ultra);
               view.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "img"));
               box.addView(view);
               box.addView(fps, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL));
@@ -216,17 +439,13 @@ jobs:
               view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
                 public void onSurfaceTextureAvailable(SurfaceTexture t, int w, int h) {
                   texture = t;
-                  t.setDefaultBufferSize(m.widthPixels, m.heightPixels);
-                  display = projection.createVirtualDisplay("pixelcolor", m.widthPixels, m.heightPixels,
-                    m.densityDpi, 0, new Surface(t), null, null);
+                  gen = new FrameGen(t, m.widthPixels, m.heightPixels, factor, fps::setText, input ->
+                    display = projection.createVirtualDisplay("pixelcolor", m.widthPixels, m.heightPixels,
+                      m.densityDpi, 0, input, null, null));
                 }
                 public void onSurfaceTextureSizeChanged(SurfaceTexture t, int w, int h) {}
                 public boolean onSurfaceTextureDestroyed(SurfaceTexture t) { return true; }
-                public void onSurfaceTextureUpdated(SurfaceTexture t) {
-                  frames++;
-                  long now = SystemClock.elapsedRealtime();
-                  if (now - since >= 1000) { fps.setText(frames + " FPS"); frames = 0; since = now; }
-                }
+                public void onSurfaceTextureUpdated(SurfaceTexture t) {}
               });
               WindowManager.LayoutParams p = new WindowManager.LayoutParams(
                 m.widthPixels, m.heightPixels,
@@ -244,7 +463,7 @@ jobs:
 
             void resize(int w, int h) {
               if (display == null) return;
-              texture.setDefaultBufferSize(w, h);
+              gen.resize(w, h);
               display.resize(w, h, getResources().getDisplayMetrics().densityDpi);
               WindowManager.LayoutParams p = (WindowManager.LayoutParams) box.getLayoutParams();
               p.width = w;
@@ -254,6 +473,7 @@ jobs:
 
             public void onDestroy() {
               if (display != null) display.release();
+              if (gen != null) gen.release();
               if (projection != null) projection.stop();
               if (box != null) wm.removeView(box);
             }

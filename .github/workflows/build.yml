@@ -22,7 +22,7 @@ jobs:
           android {
             namespace 'de.pixelcolor'
             compileSdk 35
-            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 5; versionName '0.5' }
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 6; versionName '0.6' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -37,6 +37,10 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <service android:name=".Overlay" android:label="Pixelcolor Scaler" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/overlay"/>
+              </service>
               <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection"/>
             </application>
           </manifest>
@@ -122,6 +126,7 @@ jobs:
               for (RadioButton r : new RadioButton[]{plain, ultra}) {
                 r.setId(View.generateViewId());
                 r.setTextColor(Color.WHITE);
+                r.setButtonTintList(android.content.res.ColorStateList.valueOf(0xFFFF9D42));
                 r.setTextSize(18);
                 group.addView(r);
               }
@@ -136,6 +141,7 @@ jobs:
                 r.setId(100 + i);
                 r.setText(names[i]);
                 r.setTextColor(Color.WHITE);
+                r.setButtonTintList(android.content.res.ColorStateList.valueOf(0xFFFF9D42));
                 r.setTextSize(18);
                 r.setPadding(0, 0, 32, 0);
                 factors.addView(r);
@@ -146,9 +152,10 @@ jobs:
               sharp.setMax(100);
               sharp.setProgress(20);
               button("Start", 0xFFFF9D42, 0xFF101C26, 72).setOnClickListener(v -> {
-                if (!Settings.canDrawOverlays(this))
-                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
-                else
+                if (Overlay.self == null) {
+                  Toast.makeText(this, "Pixelcolor Scaler bei Bedienungshilfen einschalten", Toast.LENGTH_LONG).show();
+                  startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                } else
                   startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), 1);
               });
               button("Stopp", 0xFF26394A, Color.WHITE, 32).setOnClickListener(v -> stopService(new Intent(this, CaptureService.class)));
@@ -223,7 +230,7 @@ jobs:
             }
 
             void size(int width, int height) {
-              w = width; h = height; mw = w / 12; mh = h / 12; fresh = true;
+              w = width; h = height; mw = w / 16; mh = h / 16; fresh = true;
               out.setDefaultBufferSize(w, h);
               if (in != null) in.setDefaultBufferSize(w, h);
               for (int i = 0; i < 3; i++) {
@@ -290,9 +297,9 @@ jobs:
               if (done) return;
               Choreographer.getInstance().postFrameCallback(this);
               long now = System.nanoTime(), period = (long) (gap / factor);
-              boolean moving = factor > 1 && now - tNew < gap + period;
-              if (!fresh && (moving || dirty) && (factor <= 1 || now >= next - 2000000)) {
-                next = Math.max(next + period, now);
+              boolean moving = factor > 1 && now - tNew < 2 * gap;
+              if (!fresh && (moving || dirty) && (factor <= 1 || now >= next - 4500000)) {
+                next = now - next > period ? now + period : next + period;
                 dirty = false;
                 bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, tex[2]);
                 glUseProgram(mix);
@@ -332,14 +339,18 @@ jobs:
 
             static final String MOTION =
               "#version 300 es\n"
-              + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B, M; uniform vec2 px; uniform float t;\n"
-              + "void main() { float best = 1e9; vec2 bv = vec2(0);\n"
-              + "for (int y = -4; y <= 4; y++) for (int x = -4; x <= 4; x++) { vec2 v = vec2(x, y); float e = length(v) * 0.025 - (x == 0 && y == 0 ? 0.04 : 0.0);\n"
-              + "for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 p = uv + vec2(i, j) * px;\n"
+              + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B; uniform vec2 px;\n"
+              + "float cost(vec2 v) { float e = length(v) * 0.015;\n"
+              + "for (int i = 0; i < 5; i++) { vec2 p = uv + (i == 0 ? vec2(0) : vec2(i < 3 ? float(i * 2 - 3) : 0.0, i > 2 ? float(i * 2 - 7) : 0.0)) * px;\n"
               + "e += dot(abs(texture(B, p).rgb - texture(A, p - v * px).rgb), vec3(0.333)); }\n"
-              + "if (e < best) { best = e; bv = v; } }\n"
+              + "return e; }\n"
+              + "void main() { vec2 bv = vec2(0); float best = cost(bv) - 0.03;\n"
+              + "for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 v = vec2(x, y) * 2.0; float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
+              + "vec2 c = bv;\n"
+              + "for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 v = c + vec2(x, y); float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
               + "o = vec4((bv * 16.0 + 128.0) / 255.0, 0, 1); }\n";
 
+            
             static final String MIX =
               "#version 300 es\n"
               + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B, M; uniform vec2 px; uniform float t;\n"
@@ -348,6 +359,26 @@ jobs:
               + "vec2 d = (texture(M, uv).rg * 255.0 - 128.0) / 16.0 * px;\n"
               + "vec3 p = texture(A, uv - d * t).rgb, n = texture(B, uv + d * (1.0 - t)).rgb;\n"
               + "o = vec4(mix(mix(p, n, t), mix(a, b, t), smoothstep(0.2, 0.5, length(p - n))), 1); }\n";
+          }
+          EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/overlay.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityFeedbackType="feedbackGeneric" android:canRetrieveWindowContent="false"/>
+          EOF
+          cat > app/src/main/java/de/pixelcolor/Overlay.java <<'EOF'
+          package de.pixelcolor;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.view.accessibility.AccessibilityEvent;
+
+          // Nur dafür da, das Bild voll deckend einzublenden. Liest keine Inhalte.
+          public class Overlay extends AccessibilityService {
+            static Overlay self;
+            protected void onServiceConnected() { self = this; }
+            public boolean onUnbind(Intent i) { self = null; stopService(new Intent(this, CaptureService.class)); return false; }
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
           }
           EOF
           cat > app/src/main/java/de/pixelcolor/CaptureService.java <<'EOF'
@@ -402,7 +433,8 @@ jobs:
             }
 
             void show() {
-              wm = getSystemService(WindowManager.class);
+              if (Overlay.self == null) { stopSelf(); return; }
+              wm = Overlay.self.getSystemService(WindowManager.class);
               DisplayMetrics m = new DisplayMetrics();
               wm.getDefaultDisplay().getRealMetrics(m);
               box = new FrameLayout(this);
@@ -416,7 +448,8 @@ jobs:
                 + "bool same(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)) < 0.125; }\n"
                 + "half4 main(float2 o) {\n"
                 + " float3 p = px(o), n = px(o + float2(0.0,-1.0)), e = px(o + float2(1.0,0.0)), s = px(o + float2(0.0,1.0)), w = px(o + float2(-1.0,0.0));\n"
-                + " float3 nw = px(o + float2(-1.0,-1.0)), ne = px(o + float2(1.0,-1.0)), se = px(o + float2(1.0,1.0)), sw = px(o + float2(-1.0,1.0));\n"
+                + " float3 nw = p, ne = p, se = p, sw = p;\n"
+                + " if (u > 0.5) { nw = px(o + float2(-1.0,-1.0)); ne = px(o + float2(1.0,-1.0)); se = px(o + float2(1.0,1.0)); sw = px(o + float2(-1.0,1.0)); }\n"
                 + " float3 a = p, b = p, c = p, d = p;\n"
                 + " if (same(w,n) && !same(w,s) && !same(n,e) && (same(nw,n) || same(nw,w) || !same(nw,se))) { if (same(nw,w)) a = w; else a = n; }\n"
                 + " if (same(n,e) && !same(n,w) && !same(e,s) && (same(ne,n) || same(ne,e) || !same(ne,sw))) { if (same(ne,e)) b = e; else b = n; }\n"
@@ -449,7 +482,7 @@ jobs:
               });
               WindowManager.LayoutParams p = new WindowManager.LayoutParams(
                 m.widthPixels, m.heightPixels,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                   | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
                   | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -457,7 +490,7 @@ jobs:
               p.gravity = Gravity.TOP | Gravity.LEFT;
               p.setFitInsetsTypes(0);
               p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-              p.alpha = 0.8f; // sonst blockiert Android die Berührungen
+              p.alpha = 1f;
               wm.addView(box, p);
             }
 

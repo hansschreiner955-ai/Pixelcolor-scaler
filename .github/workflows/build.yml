@@ -22,7 +22,7 @@ jobs:
           android {
             namespace 'de.pixelcolor'
             compileSdk 35
-            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 8; versionName '0.8' }
+            defaultConfig { applicationId 'de.pixelcolor'; minSdk 33; targetSdk 34; versionCode 9; versionName '0.9' }
           }
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -193,10 +193,12 @@ jobs:
             EGLSurface win;
             SurfaceTexture in, out;
             Surface inSurface;
-            int w, h, mw, mh, cur, oes, copy, motion, smooth, mix, real, shown;
-            final int[] tex = new int[4], fbo = new int[4];
+            int w, h, mw, mh, oes, copy, motion, smooth, mix, real, shown;
+            final int[] tex = new int[5], fbo = new int[5];
             final float[] matrix = new float[16];
             long tNew, gap = 33000000, next, since;
+            java.nio.ByteBuffer now8, old8;
+            int prev = 0, cur = 1, spare = 4, reader;
             boolean fresh = true, dirty, done;
 
             FrameGen(SurfaceTexture target, int width, int height, float f, Consumer<String> text, Consumer<Surface> ready) {
@@ -217,8 +219,11 @@ jobs:
                 int[] id = new int[1];
                 glGenTextures(1, id, 0);
                 oes = id[0];
-                glGenTextures(4, tex, 0);
-                glGenFramebuffers(4, fbo, 0);
+                glGenTextures(5, tex, 0);
+                glGenFramebuffers(5, fbo, 0);
+              int[] r = new int[1];
+              glGenFramebuffers(1, r, 0);
+              reader = r[0];
                 size(width, height);
                 in = new SurfaceTexture(oes);
                 in.setDefaultBufferSize(w, h);
@@ -233,10 +238,12 @@ jobs:
               w = width; h = height; mw = w / 12; mh = h / 12; fresh = true;
               out.setDefaultBufferSize(w, h);
               if (in != null) in.setDefaultBufferSize(w, h);
-              for (int i = 0; i < 4; i++) {
+              now8 = java.nio.ByteBuffer.allocateDirect((w / 8) * (h / 8) * 4);
+            old8 = java.nio.ByteBuffer.allocateDirect((w / 8) * (h / 8) * 4);
+            for (int i = 0; i < 5; i++) {
                 glBindTexture(GL_TEXTURE_2D, tex[i]);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i < 2 ? w : mw, i < 2 ? h : mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, i < 2 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, i < 2 || i == 4 ? w : mw, i < 2 || i == 4 ? h : mh, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, i < 2 || i == 4 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
@@ -285,15 +292,21 @@ jobs:
               if (done) return;
               in.updateTexImage();
               in.getTransformMatrix(matrix);
-              cur = 1 - cur;
               glActiveTexture(GL_TEXTURE0);
               glBindTexture(0x8D65, oes);
               glUseProgram(copy);
               glUniformMatrix4fv(glGetUniformLocation(copy, "T"), 1, false, matrix, 0);
-              pass(copy, fbo[cur], w, h);
-            mips(tex[cur]);
-              if (fresh) { cur = 1 - cur; pass(copy, fbo[cur], w, h); mips(tex[cur]); fresh = false; }
-              bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, 0);
+              pass(copy, fbo[spare], w, h);
+              mips(tex[spare]);
+              // doppeltes Bild? verkleinerte Fassung mit dem letzten vergleichen
+              glBindFramebuffer(GL_FRAMEBUFFER, reader);
+              glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[spare], 3);
+              glReadPixels(0, 0, w / 8, h / 8, GL_RGBA, GL_UNSIGNED_BYTE, now8);
+              if (!fresh && now8.equals(old8)) return;
+              java.nio.ByteBuffer swap = old8; old8 = now8; now8 = swap;
+              if (fresh) { pass(copy, fbo[cur], w, h); mips(tex[cur]); fresh = false; }
+              int free = prev; prev = cur; cur = spare; spare = free;
+              bind(0, tex[prev]); bind(1, tex[cur]); bind(2, 0);
               if (factor > 1) {
               pass(motion, fbo[3], mw, mh);
               bind(2, tex[3]);
@@ -312,7 +325,7 @@ jobs:
               if (!fresh && (moving || dirty) && (factor <= 1 || now >= next - 4500000)) {
                 next = now - next > period ? now + period : next + period;
                 dirty = false;
-                bind(0, tex[1 - cur]); bind(1, tex[cur]); bind(2, tex[2]);
+                bind(0, tex[prev]); bind(1, tex[cur]); bind(2, tex[2]);
                 glUseProgram(mix);
                 glUniform1f(glGetUniformLocation(mix, "t"), factor > 1 ? Math.min(1f, (now - tNew) / (float) gap) : 1f);
                 pass(mix, 0, w, h);
@@ -351,11 +364,11 @@ jobs:
             static final String MOTION =
               "#version 300 es\n"
               + "precision highp float; in vec2 uv; out vec4 o; uniform sampler2D A, B; uniform vec2 px;\n"
-              + "float cost(vec2 v) { float e = length(v) * 0.015;\n"
-              + "for (int i = 0; i < 5; i++) { vec2 p = uv + (i == 0 ? vec2(0) : vec2(i < 3 ? float(i * 2 - 3) : 0.0, i > 2 ? float(i * 2 - 7) : 0.0)) * px;\n"
+              + "float cost(vec2 v) { float e = length(v) * 0.025;\n"
+              + "for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { vec2 p = uv + vec2(i, j) * 2.0 * px;\n"
               + "e += dot(abs(textureLod(B, p, 3.0).rgb - textureLod(A, p - v * px, 3.0).rgb), vec3(0.333)); }\n"
               + "return e; }\n"
-              + "void main() { vec2 bv = vec2(0); float best = cost(bv) - 0.03;\n"
+              + "void main() { vec2 bv = vec2(0); float best = cost(bv) - 0.05;\n"
               + "for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { vec2 v = vec2(x, y) * 3.0; float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
               + "vec2 c = bv;\n"
               + "for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 v = c + vec2(x, y); float e = cost(v); if (e < best) { best = e; bv = v; } }\n"
